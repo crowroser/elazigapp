@@ -79,6 +79,35 @@ function haversineDistance(lat1: number, lon1: number, lat2: number, lon2: numbe
   return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
+function mergeMapStations(stations: BusStation[], mapStations: BusStation[]): BusStation[] {
+  const merged = [...stations];
+  for (const mapStation of mapStations) {
+    const duplicate = merged.some(
+      (station) =>
+        station.lat != null &&
+        station.lng != null &&
+        mapStation.lat != null &&
+        mapStation.lng != null &&
+        haversineDistance(station.lat, station.lng, mapStation.lat, mapStation.lng) < 0.02
+    );
+    if (!duplicate) merged.push(mapStation);
+  }
+  return merged;
+}
+
+function mergeRouteLines(routes: RouteLineItem[], fallbackRoutes: RouteLineItem[]): RouteLineItem[] {
+  const merged = [...routes];
+  for (const route of fallbackRoutes) {
+    const duplicate = merged.some(
+      (existing) =>
+        normalizeText(existing.kod) === normalizeText(route.kod) ||
+        (route.hatNo > 0 && existing.hatNo === route.hatNo)
+    );
+    if (!duplicate) merged.push(route);
+  }
+  return merged.sort((a, b) => a.hatNo - b.hatNo);
+}
+
 function formatDistance(km: number | null | undefined): string {
   if (km == null || Number.isNaN(km)) return '';
   if (km < 1) return `${Math.round(km * 1000)} m`;
@@ -252,10 +281,26 @@ export default function TransitScreen() {
           ApiService.getAllRoutesWithCache().catch(() => ({ data: [] as RouteLineItem[], stale: true, at: 0 })),
           ApiService.getOverviewLines().catch(() => []),
         ]);
+        let mapData = {
+          stations: [] as BusStation[],
+          routes: [] as RouteLineItem[],
+          vehicles: [] as RealtimeBusInfo[],
+        };
+        try {
+          mapData = await ApiService.getAkilliBiletimMapData();
+        } catch (e) {
+          console.log('Akıllı Biletim harita verisi hatası:', e);
+          try {
+            mapData.routes = await ApiService.getAkilliBiletimRoutes();
+          } catch (routeError) {
+            console.log('Akıllı Biletim hat listesi hatası:', routeError);
+          }
+        }
 
         if (cancelled) return;
-        setStations(stRes.data);
-        setAllRoutes(rtsRes.data);
+        const availableStations = mergeMapStations(stRes.data, mapData.stations);
+        setStations(availableStations);
+        setAllRoutes(mergeRouteLines(rtsRes.data, mapData.routes));
         setOverviewLines(ovLines);
 
         // LeafletMap'e tüm hat çizgilerini besle (şehir geneli çizgiler)
@@ -266,7 +311,7 @@ export default function TransitScreen() {
         // İlk açılışta favori durak varsa onu seç; yoksa konum geldiğinde en yakın durak seçilir
         // (konum reddedilirse aşağıdaki yedek seçim şehir merkezine en yakın durağı alır)
         const fav = await PrefsService.getFavoriteStop().catch(() => null);
-        const favStation = fav ? stRes.data.find((s) => String(s.id) === String(fav.id)) : null;
+        const favStation = fav ? availableStations.find((s) => String(s.id) === String(fav.id)) : null;
         if (favStation && favStation.lat && favStation.lng) {
           didAutoSelectRef.current = true;
           setSelectedStation(favStation);
@@ -344,11 +389,18 @@ export default function TransitScreen() {
           mapRef.current?.updateBuses(filtered);
         } else {
           const snapshot = await ApiService.getAllLiveVehiclesDetailed();
-          if (snapshot.vehicles.length > 0) {
-            setAllLiveVehicles(snapshot.vehicles);
-            setLiveVehiclesGeneratedUtc(snapshot.generatedUtc);
+          let vehicles = snapshot.vehicles;
+          let generatedUtc = snapshot.generatedUtc;
+          if (vehicles.length === 0) {
+            const mapData = await ApiService.getAkilliBiletimMapData();
+            vehicles = mapData.vehicles;
+            generatedUtc = vehicles.length > 0 ? new Date().toISOString() : '';
+          }
+          if (vehicles.length > 0) {
+            setAllLiveVehicles(vehicles);
+            setLiveVehiclesGeneratedUtc(generatedUtc);
             setLiveStatus('live');
-            mapRef.current?.updateBuses(snapshot.vehicles, snapshot.generatedUtc);
+            mapRef.current?.updateBuses(vehicles, generatedUtc);
           } else {
             setLiveStatus('stale');
           }
@@ -371,6 +423,11 @@ export default function TransitScreen() {
   const loadStationArrivals = useCallback(async (stopId: string) => {
     setStationLoading(true);
     try {
+      if (stopId.startsWith('akilli:')) {
+        setStationBuses([]);
+        setBusCountdowns({});
+        return;
+      }
       const buses = await ApiService.getStationRemainingTime(stopId);
       setStationBuses(buses);
 
@@ -564,10 +621,14 @@ export default function TransitScreen() {
       setSnapPoint('half');
       const qNorm = normalizeText(routeCodeOrHatNo);
       const matched = allRoutes.find(
-        (r) => String(r.hatNo) === routeCodeOrHatNo || normalizeText(r.kod) === qNorm
+        (r) =>
+          String(r.hatNo) === routeCodeOrHatNo ||
+          r.lineLabel === routeCodeOrHatNo ||
+          normalizeText(r.kod) === qNorm
       );
       const targetKod = matched ? matched.kod : routeCodeOrHatNo;
-      const displayName = routeName || (matched ? `Hat ${matched.hatNo} - ${matched.aciklama}` : `Hat ${routeCodeOrHatNo}`);
+      const displayNo = matched?.lineLabel || matched?.hatNo || routeCodeOrHatNo;
+      const displayName = routeName || (matched ? `Hat ${displayNo} - ${matched.aciklama}` : `Hat ${routeCodeOrHatNo}`);
 
       try {
         const fetched = await ApiService.getBusRoutes(targetKod);
@@ -809,9 +870,10 @@ export default function TransitScreen() {
     if (!normSearchQuery) return allRoutes.slice(0, 15);
     return allRoutes.filter((rt) => {
       const mNo = normalizeText(String(rt.hatNo)).includes(normSearchQuery);
+      const mLabel = normalizeText(rt.lineLabel || '').includes(normSearchQuery);
       const mKod = normalizeText(rt.kod).includes(normSearchQuery);
       const mDesc = normalizeText(rt.aciklama).includes(normSearchQuery);
-      return mNo || mKod || mDesc;
+      return mNo || mLabel || mKod || mDesc;
     });
   }, [allRoutes, normSearchQuery]);
 
@@ -897,19 +959,25 @@ export default function TransitScreen() {
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.routeChipsScroll}
           >
-            {sortedRouteChips.slice(0, 18).map((rt) => {
-              const activeCount = activeBusCountsByRoute[rt.kod] || 0;
-              const isSelected = selectedRoute?.routeCode === rt.kod;
-              return (
-                <RouteChip
-                  key={rt.kod}
-                  routeCode={String(rt.hatNo || rt.kod)}
-                  activeBusCount={activeCount}
-                  selected={isSelected}
-                  onPress={() => handleSelectRoute(rt.kod, rt.aciklama)}
-                />
-              );
-            })}
+            {sortedRouteChips.length === 0 ? (
+              <Text style={{ color: Theme.colors.textMuted, fontSize: 12 }}>
+                Hat numaraları alınamıyor
+              </Text>
+            ) : (
+              sortedRouteChips.slice(0, 18).map((rt) => {
+                const activeCount = activeBusCountsByRoute[rt.kod] || 0;
+                const isSelected = selectedRoute?.routeCode === rt.kod;
+                return (
+                  <RouteChip
+                    key={rt.kod}
+                    routeCode={rt.lineLabel || String(rt.hatNo || rt.kod)}
+                    activeBusCount={activeCount}
+                    selected={isSelected}
+                    onPress={() => handleSelectRoute(rt.kod, rt.aciklama)}
+                  />
+                );
+              })
+            )}
           </ScrollView>
 
           <LiveBadge
@@ -1110,8 +1178,12 @@ export default function TransitScreen() {
                 <Card style={styles.emptyCard}>
                   <EmptyState
                     icon="bus-clock"
-                    title="Yaklaşan otobüs yok"
-                    description="Şu an bu durağa yaklaşmakta olan aktif otobüs bulunamadı."
+                    title={selectedStation.dataSource === 'akillibiletim' ? 'Varış verisi sunulmuyor' : 'Yaklaşan otobüs yok'}
+                    description={
+                      selectedStation.dataSource === 'akillibiletim'
+                        ? 'Bu durak için harita konumu mevcut; yaklaşan otobüs bilgisi kaynakta yer almıyor.'
+                        : 'Şu an bu durağa yaklaşmakta olan aktif otobüs bulunamadı.'
+                    }
                   />
                 </Card>
               ) : (
@@ -1418,7 +1490,7 @@ export default function TransitScreen() {
                       onPress={() => handleSelectRoute(rt.kod, rt.aciklama)}
                     >
                       <View style={styles.routeGridBadge}>
-                        <Text style={styles.routeGridBadgeText}>Hat {rt.hatNo}</Text>
+                        <Text style={styles.routeGridBadgeText}>Hat {rt.lineLabel || rt.hatNo || rt.kod}</Text>
                       </View>
                       <Text style={styles.routeGridDesc} numberOfLines={1}>{rt.aciklama}</Text>
                       {cnt > 0 ? (
@@ -1467,10 +1539,10 @@ export default function TransitScreen() {
                       onPress={() => handleSelectRoute(rt.kod, rt.aciklama)}
                     >
                       <View style={styles.routeGridBadge}>
-                        <Text style={styles.routeGridBadgeText}>Hat {rt.hatNo}</Text>
+                        <Text style={styles.routeGridBadgeText}>Hat {rt.lineLabel || rt.hatNo || rt.kod}</Text>
                       </View>
                       <Text style={styles.searchResultName} numberOfLines={1}>
-                        Hat {rt.hatNo} · {rt.aciklama}
+                        Hat {rt.lineLabel || rt.hatNo || rt.kod} · {rt.aciklama}
                       </Text>
                       <Ionicons name="chevron-forward" size={14} color={Theme.colors.textMuted} />
                     </TouchableOpacity>

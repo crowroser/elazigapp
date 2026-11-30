@@ -505,6 +505,10 @@ export function buildLeafletHtml(
         var icon = createMarkerIcon(item, isSelected);
         var marker = L.marker([item.lat, item.lng], { icon: icon, zIndexOffset: isSelected ? 500 : 100 });
         marker.bindPopup(createPopupContent(item));
+        if (item.type === 'station') {
+          marker.bindTooltip(esc(item.name), { direction: 'top', offset: [0, -6], className: 'station-label' });
+          marker._showStationLabel = true;
+        }
 
         marker.on('click', function() {
           var payload = JSON.stringify({ type: 'markerPress', marker: item, id: item.id });
@@ -515,8 +519,20 @@ export function buildLeafletHtml(
         markerMap[String(item.id)] = marker;
         markerContainer.addLayer(marker);
       });
+      refreshStationLabels();
     }
 
+    function refreshStationLabels() {
+      var showLabels = map.getZoom() >= 16;
+      Object.keys(markerMap).forEach(function(id) {
+        var marker = markerMap[id];
+        if (!marker._showStationLabel) return;
+        if (showLabels) marker.openTooltip();
+        else marker.closeTooltip();
+      });
+    }
+
+    map.on('zoomend', refreshStationLabels);
     renderMarkers(${JSON.stringify(markers)}, currentSelectedId);
 
     window.updateMarkers = function(newItems, selId) {

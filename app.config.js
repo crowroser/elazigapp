@@ -58,7 +58,7 @@ module.exports = {
         monochromeImage: "./assets/images/android-icon-monochrome.png"
       },
       package: "com.crowroser.elazigsehir",
-      versionCode: 11,
+      versionCode: 22,
       googleServicesFile: process.env.GOOGLE_SERVICES_JSON ?? "./google-services.json",
       permissions: ["android.permission.NFC"]
     },

@@ -30,6 +30,7 @@ export interface RouteLineItem {
   kod: string;
   aciklama: string;
   hatNo: number;
+  lineLabel?: string;
 }
 
 export interface RouteVariantItem {
@@ -98,6 +99,7 @@ export interface RouteScheduleItem {
 }
 
 export interface RealtimeBusInfo {
+  key?: string;
   state?: number;
   plaka?: string;
   surucu?: string;
@@ -169,6 +171,7 @@ export interface BusStation {
   name: string;
   code: string;
   direction: string;
+  dataSource?: 'akillibiletim';
   lat?: number;
   lng?: number;
   lines: string[];
@@ -315,6 +318,7 @@ export const FIRAT_UNI_UNITS: Record<string, string> = {
  *   /api/balance/inquiry (POST, antiforgery token + cookie zorunlu)
  */
 const ELAZIGKART_BASE = 'https://elazigkart.elazig.bel.tr';
+const AKILLIBILETIM_BASE = 'https://www.akillibiletim.com';
 const ELAZIGKART_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36';
 
@@ -393,6 +397,270 @@ async function fetchElazigKartJson(path: string, retryCount = 1): Promise<any> {
     console.log(`ElazığKart API hatası [${cleanPath}]:`, e);
     return null;
   }
+}
+
+export interface AkilliBiletimMapData {
+  stations: BusStation[];
+  routes: RouteLineItem[];
+  vehicles: RealtimeBusInfo[];
+}
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code: string) => String.fromCodePoint(parseInt(code, 16)));
+}
+
+function parseHtmlAttributes(tag: string): Record<string, string> {
+  const attributes: Record<string, string> = {};
+  const pattern = /([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(tag))) {
+    const name = match[1].toLowerCase();
+    if (name === 'input' || name === 'select' || name === 'option' || name === 'button') continue;
+    attributes[name] = decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? '');
+  }
+  return attributes;
+}
+
+function parseAkilliBiletimRoutes(page: string): RouteLineItem[] {
+  const listbox = /<table\b[^>]*id=["'][^"']*ddl_Hat_DDD_L_LBT["'][^>]*>([\s\S]*?)<\/table>/i.exec(page);
+  if (!listbox) return [];
+
+  const valuesMatch = /['"]itemsValue['"]\s*:\s*\[((?:\\.|[^\]])*)\]/i.exec(page);
+  const values = valuesMatch
+    ? [...valuesMatch[1].matchAll(/'((?:\\.|[^'])*)'|"((?:\\.|[^"])*)"/g)].map((match) =>
+        fixMojibake(decodeHtmlEntities((match[1] ?? match[2]).replace(/\\(['"\\])/g, '$1'))).trim()
+      )
+    : [];
+  const labels: string[] = [];
+  for (const row of listbox[1].matchAll(/<tr\b[^>]*class=["'][^"']*dxeListBoxItemRow[^"']*["'][^>]*>([\s\S]*?)<\/tr>/gi)) {
+    const label = fixMojibake(decodeHtmlEntities(row[1].replace(/<[^>]*>/g, ' ')))
+      .replace(/\u00a0/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (label) labels.push(label);
+  }
+
+  return labels
+    .map((label, index) => {
+      const lineMatch = /^(\d+[a-z]?)\s+(.+)$/i.exec(label);
+      const code = values[index] || label;
+      return {
+        kod: code,
+        aciklama: lineMatch ? lineMatch[2].trim() : label,
+        hatNo: lineMatch ? Number.parseInt(lineMatch[1], 10) || 0 : 0,
+        lineLabel: lineMatch?.[1],
+      };
+    })
+    .filter((route) => route.kod.length > 0)
+    .sort((a, b) => a.hatNo - b.hatNo);
+}
+
+function buildAkilliBiletimFormPost(page: string, submitSelection: boolean): string {
+  const formMatch = /<form\b[^>]*>([\s\S]*?)<\/form>/i.exec(page);
+  if (!formMatch) throw new Error('Akıllı Biletim şehir formu bulunamadı.');
+
+  const fields = new Map<string, string>();
+  let selectButton: { name: string; value: string } | null = null;
+  const form = formMatch[1];
+  for (const match of form.matchAll(/<input\b[^>]*>/gi)) {
+    const attributes = parseHtmlAttributes(match[0]);
+    const name = attributes.name;
+    const type = (attributes.type || 'text').toLowerCase();
+    if (name && (type === 'hidden' || type === 'text' || type === 'password')) {
+      fields.set(name, attributes.value || '');
+    }
+    if (name && type === 'submit' && /btn_Select$/i.test(name)) {
+      selectButton = { name, value: attributes.value || '' };
+    }
+  }
+  for (const match of form.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/gi)) {
+    const attributes = parseHtmlAttributes(match[0].slice(0, match[0].indexOf('>') + 1));
+    if (attributes.name && /btn_Select$/i.test(attributes.name)) {
+      selectButton = {
+        name: attributes.name,
+        value: attributes.value || decodeHtmlEntities(match[1].replace(/<[^>]*>/g, ' ')).trim(),
+      };
+    }
+  }
+
+  let cityField = '';
+  let cityValue = '';
+  for (const selectMatch of form.matchAll(/<select\b[^>]*>([\s\S]*?)<\/select>/gi)) {
+    const attributes = parseHtmlAttributes(selectMatch[0].slice(0, selectMatch[0].indexOf('>') + 1));
+    if (!attributes.name || !/ddl_City$/i.test(attributes.name)) continue;
+    cityField = attributes.name;
+    for (const optionMatch of selectMatch[1].matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option>/gi)) {
+      const optionAttributes = parseHtmlAttributes(`<option ${optionMatch[1]}>`);
+      const label = fixMojibake(decodeHtmlEntities(optionMatch[2].replace(/<[^>]*>/g, ' ')))
+        .replace(/\uFFFD/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/ı/g, 'i');
+      if (label.startsWith('elaz') && optionAttributes.value) {
+        cityValue = optionAttributes.value;
+        break;
+      }
+    }
+    break;
+  }
+  if (!cityField || !cityValue) throw new Error('Elazığ şehir seçeneği Akıllı Biletim formunda bulunamadı.');
+  fields.set(cityField, cityValue);
+
+  if (submitSelection) {
+    if (!selectButton) throw new Error('Akıllı Biletim hat formu gönderme düğmesi bulunamadı.');
+    fields.set(selectButton.name, selectButton.value);
+  } else {
+    fields.set('__EVENTTARGET', cityField);
+    fields.set('__EVENTARGUMENT', '');
+  }
+
+  return [...fields.entries()]
+    .map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
+    .join('&');
+}
+
+let akilliBiletimMapCache: AkilliBiletimMapData | null = null;
+let akilliBiletimMapCacheUntil = 0;
+let akilliBiletimMapCacheError: unknown = null;
+let akilliBiletimMapInFlight: Promise<AkilliBiletimMapData> | null = null;
+let akilliBiletimRouteCache: RouteLineItem[] | null = null;
+
+async function fetchAkilliBiletimMapData(): Promise<AkilliBiletimMapData> {
+  if (Date.now() < akilliBiletimMapCacheUntil) {
+    if (akilliBiletimMapCache) return akilliBiletimMapCache;
+    throw akilliBiletimMapCacheError || new Error('Akıllı Biletim harita verisi geçici olarak kullanılamıyor.');
+  }
+  if (akilliBiletimMapInFlight) return akilliBiletimMapInFlight;
+
+  akilliBiletimMapInFlight = (async () => {
+    try {
+      const cityPageUrl = `${AKILLIBILETIM_BASE}/tHAD_GNC-01.aspx`;
+      const pageResponse = await fetch(cityPageUrl, {
+        headers: {
+          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          referer: `${AKILLIBILETIM_BASE}/`,
+        },
+        credentials: 'include',
+      });
+      if (!pageResponse.ok) throw new Error(`Akıllı Biletim hat sayfası HTTP ${pageResponse.status}`);
+      const pageHtml = await pageResponse.text();
+      const postForm = (body: string) =>
+        fetch(cityPageUrl, {
+          method: 'POST',
+          headers: {
+            accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            origin: AKILLIBILETIM_BASE,
+            referer: cityPageUrl,
+          },
+          body,
+          credentials: 'include',
+        });
+      const cityResponse = await postForm(buildAkilliBiletimFormPost(pageHtml, false));
+      if (!cityResponse.ok) throw new Error(`Akıllı Biletim şehir seçimi HTTP ${cityResponse.status}`);
+      await cityResponse.text();
+      const routePageResponse = await fetch(cityPageUrl, {
+        headers: {
+          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          referer: cityPageUrl,
+        },
+        credentials: 'include',
+      });
+      if (!routePageResponse.ok) throw new Error(`Akıllı Biletim hat listesi HTTP ${routePageResponse.status}`);
+      const routePageHtml = await routePageResponse.text();
+      const routes = parseAkilliBiletimRoutes(routePageHtml);
+      if (routes.length > 0) akilliBiletimRouteCache = routes;
+      const formResponse = await postForm(buildAkilliBiletimFormPost(routePageHtml, true));
+      if (!formResponse.ok) throw new Error(`Akıllı Biletim hat seçimi HTTP ${formResponse.status}`);
+      await formResponse.text();
+
+      const response = await fetch(`${AKILLIBILETIM_BASE}/GService.asmx/GetGoogleObject`, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json, text/javascript, */*; q=0.01',
+          'content-type': 'application/json; charset=UTF-8',
+          origin: AKILLIBILETIM_BASE,
+          referer: `${AKILLIBILETIM_BASE}/tHAD_GNC-00.aspx`,
+          'x-requested-with': 'XMLHttpRequest',
+        },
+        body: '',
+        credentials: 'include',
+      });
+      if (!response.ok) throw new Error(`Akıllı Biletim harita API'si HTTP ${response.status}`);
+
+      const payload = await response.json();
+      const rawData = typeof payload?.d === 'string' ? JSON.parse(payload.d) : payload?.d;
+      const points: any[] = Array.isArray(rawData?.Points) ? rawData.Points : [];
+      const validPoints = points
+        .map((point) => ({
+          id: String(point?.ID || ''),
+          name: fixMojibake(String(point?.ToolTip || '')).trim(),
+          lat: Number(point?.Latitude),
+          lng: Number(point?.Longitude),
+        }))
+        .filter(
+          (point) =>
+            point.id.length > 0 &&
+            Number.isFinite(point.lat) &&
+            Number.isFinite(point.lng) &&
+            point.lat >= -90 &&
+            point.lat <= 90 &&
+            point.lng >= -180 &&
+            point.lng <= 180 &&
+            point.lat !== 0 &&
+            point.lng !== 0
+        );
+
+      const stations: BusStation[] = validPoints
+        .filter((point) => /^Durak/i.test(point.id))
+        .map((point) => ({
+          id: `akilli:${point.id}`,
+          name: point.name || point.id,
+          code: point.id,
+          direction: '',
+          dataSource: 'akillibiletim',
+          lat: point.lat,
+          lng: point.lng,
+          lines: [],
+        }));
+      const vehicles: RealtimeBusInfo[] = validPoints
+        .filter((point) => /^Bus/i.test(point.id))
+        .map((point) => ({
+          key: `akilli:${point.id}`,
+          enlem: point.lat,
+          boylam: point.lng,
+        }));
+
+      if (stations.length === 0 && vehicles.length === 0) {
+        throw new Error('Akıllı Biletim harita yanıtında kullanılabilir durak veya araç konumu yok.');
+      }
+
+      const result = { stations, routes, vehicles };
+      akilliBiletimMapCache = result;
+      akilliBiletimMapCacheUntil = Date.now() + 8_000;
+      akilliBiletimMapCacheError = null;
+      return result;
+    } catch (error) {
+      akilliBiletimMapCache = null;
+      akilliBiletimMapCacheUntil = Date.now() + 15_000;
+      akilliBiletimMapCacheError = error;
+      throw error;
+    } finally {
+      akilliBiletimMapInFlight = null;
+    }
+  })();
+
+  return akilliBiletimMapInFlight;
 }
 
 // Hat kodu → sunucu id ve varyant önbelleği (her hat için tekrar tekrar sorgu atmamak için)
@@ -1131,6 +1399,24 @@ export const ApiService = {
       console.log('Tüm canlı araçlar detaylı API hatası:', e);
       return { generatedUtc: '', vehicles: [] };
     }
+  },
+
+  /**
+   * Akıllı Biletim'in HTML hat kataloğu ve HAR'da doğrulanan şehir geneli harita verisi.
+   * Harita noktaları hat/plaka veya durağa varış bilgisi sağlamadığından bunlar türetilmez.
+   */
+  async getAkilliBiletimMapData(): Promise<AkilliBiletimMapData> {
+    return fetchAkilliBiletimMapData();
+  },
+
+  async getAkilliBiletimRoutes(): Promise<RouteLineItem[]> {
+    if (akilliBiletimRouteCache) return akilliBiletimRouteCache;
+    try {
+      await fetchAkilliBiletimMapData();
+    } catch (error) {
+      if (!akilliBiletimRouteCache) throw error;
+    }
+    return akilliBiletimRouteCache || [];
   },
 
   /**
